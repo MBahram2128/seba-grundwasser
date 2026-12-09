@@ -1,0 +1,52 @@
+name: Grundwasser-Abruf
+
+on:
+  schedule:
+    # 4x täglich, Zeiten in UTC: 04:17, 10:17, 16:17, 22:17
+    # = 05:17, 11:17, 17:17, 23:17 Uhr Winterzeit (Sommerzeit +1 h)
+    - cron: "17 4,10,16,22 * * *"
+  workflow_dispatch: {}   # "Run workflow"-Knopf für einen Abruf von Hand
+
+permissions:
+  contents: write
+
+concurrency:
+  group: grundwasser-abruf
+  cancel-in-progress: false
+
+jobs:
+  abruf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Repository holen
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Playwright und Chromium installieren
+        run: |
+          pip install --quiet "playwright>=1.40"
+          python -m playwright install --with-deps chromium
+
+      - name: Grundwasser abrufen
+        env:
+          SEBA_EINSTIEGSLINK: ${{ secrets.SEBA_EINSTIEGSLINK }}
+          SEBA_GW_HOME: ${{ runner.temp }}/seba
+        run: python seba_gw.py fetch --out-dir data
+
+      - name: Ergebnis speichern
+        if: always()
+        run: |
+          git config user.name "grundwasser-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "Keine Änderungen."
+          else
+            git commit -m "Abruf $(date -u +'%Y-%m-%d %H:%M') UTC"
+            git push
+          fi
