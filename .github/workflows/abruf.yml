@@ -34,7 +34,11 @@ jobs:
 
       - name: Grundwasser abrufen
         env:
-          SEBA_EINSTIEGSLINK: ${{ secrets.SEBA_EINSTIEGSLINK }}
+          # Öffentlicher Gast-Link der Gemeinde (steht auch auf karlsfeld.de)
+          SEBA_EINSTIEGSLINK: "https://seba-hydrocenter.com/login?publicUser=gemeinde_karlsfeld"
+          SEBA_EINSTIEG_REFERER: "https://www.karlsfeld.de/Grundwasserpegelstaende.n101.html"
+          # Optionale Reserve, falls der automatische Gast-Login einmal klemmt
+          SEBA_TOKEN: ${{ secrets.SEBA_TOKEN }}
           SEBA_GW_HOME: ${{ runner.temp }}/seba
         run: python seba_gw.py fetch --out-dir data
 
