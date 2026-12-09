@@ -78,11 +78,12 @@ LOG_FILE = "seba_gw.log"
 DEFAULT_CONFIG: dict[str, Any] = {
     "api_base": "https://seba-hydrocenter.com",
     "sensoren": {
-        "95857": {"name": "Krenmoosstraße", "lage": ""},
-        "95856": {"name": "Hochstraße", "lage": ""},
-        "95855": {"name": "Heizkraftwerk", "lage": ""},
-        "95854": {"name": "Frühlingsplatz", "lage": ""},
-        "95858": {"name": "Prinzenpark", "lage": ""},
+        # gok_mnn = Geländeoberkante an der Messstelle in m ü. NN (Angabe Gemeinde/SEBA)
+        "95857": {"name": "Krenmoosstraße", "gok_mnn": 488.64, "lage": ""},
+        "95856": {"name": "Hochstraße", "gok_mnn": 484.11, "lage": ""},
+        "95855": {"name": "Heizkraftwerk", "gok_mnn": 490.59, "lage": ""},
+        "95854": {"name": "Frühlingsplatz", "gok_mnn": 492.28, "lage": ""},
+        "95858": {"name": "Prinzenpark", "gok_mnn": 495.96, "lage": ""},
     },
     # Werte älter als das gelten als "veraltet / vorübergehend offline"
     "max_alter_stunden": 48,
@@ -677,6 +678,13 @@ class StationResult:
     max_all_zeit: dt.datetime | None = None
     mittel_all: float | None = None
     verlauf_start: dt.datetime | None = None
+    gok: float | None = None
+
+    def flur(self, level: float | None) -> float | None:
+        """Flurabstand (m unter GOK) für eine absolute Höhe in m ü. NN."""
+        if self.gok is None or level is None:
+            return None
+        return round(self.gok - level, 3)
     einheit_api: str | None = None
     rohdaten: Any = None
     neue_werte: int = 0
@@ -736,7 +744,8 @@ def run_fetch(cfg: dict[str, Any]) -> Report:
 
     for sid, meta in cfg["sensoren"].items():
         meta = meta if isinstance(meta, dict) else {"name": str(meta)}
-        r = StationResult(sensor_id=sid, name=meta.get("name", sid), lage=meta.get("lage", ""))
+        r = StationResult(sensor_id=sid, name=meta.get("name", sid), lage=meta.get("lage", ""),
+                          gok=parse_value(meta.get("gok_mnn")))
         try:
             try:
                 raw = fetch_sensor_raw(cfg, sid, token)
@@ -854,16 +863,21 @@ def render_report(rep: Report, cfg: dict[str, Any]) -> str:
         "",
         f"Einheit aller Werte: **{unit}**. " + erklaerung,
         "",
-        f"| Messstelle | Stand [{unit}] | Messzeit | Alter | Δ 24 h | Δ 7 T | Δ 30 T | Trend (7 T) "
-        "| Mittel seit Beginn | Höchststand (Datum) | Status |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        f"| Messstelle | Stand [{unit}] | Flurabstand [m u. GOK] | Messzeit | Alter | Δ 24 h | Δ 7 T "
+        "| Δ 30 T | Trend (7 T) | Mittel seit Beginn | Höchststand (Datum) | Status |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     stale, errors = [], []
     for r in rep.stationen:
+        # Flurabstand nur bei absoluten Höhen (m ü. NN) und bekannter GOK der Messstelle
+        flur = lambda lvl, r=r: (_fmt(r.flur(lvl)) if rep.konvention == "mnn"  # noqa: E731
+                                 and r.flur(lvl) is not None else "—")
+        flur_kl = lambda lvl, r=r: (f" ({_fmt(r.flur(lvl))} u. GOK)"  # noqa: E731
+                                    if rep.konvention == "mnn" and r.flur(lvl) is not None else "")
         if r.wert is None:
             status = "❌ keine Daten" + (f" ({r.fehler[:80]})" if r.fehler else "")
             errors.append(r.name)
-            lines.append(f"| {r.name} ({r.sensor_id}) | — | — | — | — | — | — | — | — | — | {status} |")
+            lines.append(f"| {r.name} ({r.sensor_id}) | — | — | — | — | — | — | — | — | — | — | {status} |")
             continue
         if r.veraltet:
             status = "⚠️ veraltet / vorübergehend offline"
@@ -873,11 +887,13 @@ def render_report(rep: Report, cfg: dict[str, Any]) -> str:
             status = "✅ aktuell" + (" (Abruf-Fehler, letzter Wert aus Speicher)" if r.fehler else "")
             stand = f"**{_fmt(r.wert)}**"
         lines.append(
-            f"| {r.name} ({r.sensor_id}) | {stand} | {loc(r.zeit)} | {_fmt_age(r.alter)} | "
+            f"| {r.name} ({r.sensor_id}) | {stand} | {flur(r.wert)} | {loc(r.zeit)} | "
+            f"{_fmt_age(r.alter)} | "
             f"{_fmt(r.d24, True)} | {_fmt(r.d7, True)} | {_fmt(r.d30, True)} | "
             f"{_trend_word(r.d7 if r.d7 is not None else r.d24, rep.konvention) if not r.veraltet else '—'} | "
-            f"{_fmt(r.mittel_all)} (seit {day(r.verlauf_start)}) | "
-            f"{_fmt(r.max_all if rep.konvention != 'flurabstand' else r.min_all)} "
+            f"{_fmt(r.mittel_all)}{flur_kl(r.mittel_all)} (seit {day(r.verlauf_start)}) | "
+            f"{_fmt(r.max_all if rep.konvention != 'flurabstand' else r.min_all)}"
+            f"{flur_kl(r.max_all) if rep.konvention == 'mnn' else ''} "
             f"({day(r.max_all_zeit if rep.konvention != 'flurabstand' else r.min_all_zeit)}) | {status} |"
         )
 
@@ -895,6 +911,10 @@ def render_report(rep: Report, cfg: dict[str, Any]) -> str:
         for r in aktuelle:
             if r.wert is None:
                 continue
+            fa = r.flur(r.wert) if rep.konvention == "mnn" else None
+            if fa is not None and fa < 0:
+                lines.append(f"🚨 {r.name}: Wasserspiegel {_fmt(-fa)} m ÜBER Geländeoberkante "
+                             f"({_fmt(r.gok)} m ü. NN) – Messwert/GOK prüfen!")
             if rep.konvention != "mnn":
                 est = _keller_estimate(cfg, r.wert, rep.konvention)
             else:
@@ -945,6 +965,10 @@ def report_dict(rep: Report, cfg: dict[str, Any]) -> dict[str, Any]:
             "mittel_gesamt": r.mittel_all, "verlauf_seit": iso(r.verlauf_start),
             "hoechststand": r.max_all, "hoechststand_zeit": iso(r.max_all_zeit),
             "tiefststand": r.min_all, "tiefststand_zeit": iso(r.min_all_zeit),
+            "gok_mnn": r.gok,
+            "flurabstand_m": r.flur(r.wert) if rep.konvention == "mnn" else None,
+            "flurabstand_mittel_m": r.flur(r.mittel_all) if rep.konvention == "mnn" else None,
+            "flurabstand_hoechststand_m": r.flur(r.max_all) if rep.konvention == "mnn" else None,
         } for r in rep.stationen],
     }
 
