@@ -104,8 +104,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # methode: "playwright" (empfohlen) | "anfrage" | "manuell"
     "auth": {
         "methode": "playwright",
-        # Einstiegslink der Gemeinde Karlsfeld (öffnet SEBA ohne Login als Gast)
-        "einstiegslink": "",
+        # Gast-Link der Gemeinde Karlsfeld (öffnet SEBA ohne Passwort)
+        "einstiegslink": "https://seba-hydrocenter.com/login?publicUser=gemeinde_karlsfeld",
+        # Seite, von der der Link aufgerufen wird (falls SEBA die Herkunft prüft)
+        "einstieg_referer": "https://www.karlsfeld.de/Grundwasserpegelstaende.n101.html",
         "playwright_timeout_s": 60,
         "anfrage": {
             "method": "POST",
@@ -186,6 +188,9 @@ def _env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     if link:
         cfg["auth"]["methode"] = "playwright"
         cfg["auth"]["einstiegslink"] = link
+    ref = os.environ.get("SEBA_EINSTIEG_REFERER", "").strip()
+    if ref:
+        cfg["auth"]["einstieg_referer"] = ref
     return cfg
 
 
@@ -367,7 +372,8 @@ def _token_via_playwright_sync(cfg: dict[str, Any]) -> str | None:
                               "domain": api.hostname or "", "path": "/"}])
             page = ctx.new_page()
             page.on("request", on_request)
-            page.goto(link, wait_until="domcontentloaded", timeout=timeout_ms)
+            referer = (auth.get("einstieg_referer") or "").strip() or None
+            page.goto(link, wait_until="domcontentloaded", timeout=timeout_ms, referer=referer)
             # Warten, bis die App ihre ersten API-Aufrufe macht
             deadline = time.monotonic() + timeout_ms / 1000
             while not found and time.monotonic() < deadline:
@@ -443,8 +449,25 @@ ANLEITUNG_TOKEN = (
 )
 
 
+def _token_from_env(info: TokenInfo | None) -> TokenInfo | None:
+    """GitHub Actions: Token aus dem Secret SEBA_TOKEN übernehmen, wenn er neuer ist."""
+    env_tok = os.environ.get("SEBA_TOKEN", "").strip()
+    if not env_tok:
+        return info
+    if env_tok.lower().startswith("bearer "):
+        env_tok = env_tok[7:].strip()
+    try:
+        exp = int(jwt_payload(env_tok)["exp"])
+    except (ValueError, KeyError):
+        log.error("Secret SEBA_TOKEN ist kein gültiger Token.")
+        return info
+    if info is None or exp > info.exp.timestamp():
+        return save_token(env_tok)
+    return info
+
+
 def get_valid_token(cfg: dict[str, Any], force_renew: bool = False) -> TokenInfo:
-    info = read_token()
+    info = _token_from_env(read_token())
     puffer = dt.timedelta(hours=float(cfg.get("token_puffer_stunden", 24)))
     if info and not force_renew and info.remaining > puffer:
         return info
