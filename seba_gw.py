@@ -93,7 +93,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     #   Werte überwiegend  > 0  -> Flurabstand (steigender Wert = SINKENDES GW)
     # Alternativ fest: "mnn_minus_gok" oder "flurabstand".
     "konvention": "auto",
-    "einheit_label": "m (mNN − GOK)",
+    # None = automatisch passend zur erkannten Konvention (SEBA Karlsfeld: "m ü. NN")
+    "einheit_label": None,
     "haus": {
         "kellerboden_mnn": None,
         # Geländeoberkante am Haus in m ü. NN, falls bekannt (z. B. aus Lageplan/Baugesuch).
@@ -569,7 +570,8 @@ def extract_points(obj: Any) -> list[tuple[dt.datetime, float]]:
                 if isinstance(v, (dict, list)):
                     walk(v)
         elif isinstance(o, list):
-            if len(o) == 2 and not isinstance(o[0], (dict, list)):
+            # [zeit, wert] oder [zeit, wert, statuskennung] (SEBA: [ms, m ü. NN, 32768])
+            if 2 <= len(o) <= 4 and not any(isinstance(x, (dict, list)) for x in o):
                 t, val = parse_time(o[0]), parse_value(o[1])
                 if t is not None and val is not None:
                     pts.append((t, val))
@@ -671,6 +673,10 @@ class StationResult:
     max30: float | None = None
     min_all: float | None = None
     max_all: float | None = None
+    min_all_zeit: dt.datetime | None = None
+    max_all_zeit: dt.datetime | None = None
+    mittel_all: float | None = None
+    verlauf_start: dt.datetime | None = None
     einheit_api: str | None = None
     rohdaten: Any = None
     neue_werte: int = 0
@@ -699,13 +705,24 @@ def _value_at(pts: list[tuple[dt.datetime, float]], target: dt.datetime,
 
 
 def detect_convention(cfg: dict[str, Any], values: list[float]) -> str:
+    """mnn = absolute Höhe des Wasserspiegels in m ü. NN (SEBA Karlsfeld, Werte ~490),
+    mnn_minus_gok = Wasserspiegel minus Gelände (≤ 0), flurabstand = Tiefe unter Gelände (> 0)."""
     k = cfg.get("konvention", "auto")
-    if k in ("mnn_minus_gok", "flurabstand"):
+    if k in ("mnn", "mnn_minus_gok", "flurabstand"):
         return k
     if not values:
-        return "mnn_minus_gok"
-    pos = sum(1 for v in values if v > 0)
-    return "flurabstand" if pos > len(values) / 2 else "mnn_minus_gok"
+        return "mnn"
+    med = sorted(values)[len(values) // 2]
+    if med > 50:
+        return "mnn"
+    return "flurabstand" if med > 0 else "mnn_minus_gok"
+
+
+UNIT_LABELS = {"mnn": "m ü. NN", "mnn_minus_gok": "m (mNN − GOK)", "flurabstand": "m unter GOK"}
+
+
+def unit_label(cfg: dict[str, Any], konv: str) -> str:
+    return cfg.get("einheit_label") or UNIT_LABELS.get(konv, "m")
 
 
 def run_fetch(cfg: dict[str, Any]) -> Report:
@@ -753,8 +770,12 @@ def run_fetch(cfg: dict[str, Any]) -> Report:
             r.alter = now - r.zeit
             r.veraltet = r.alter > max_alter
             r.verlauf_tage = (hist[-1][0] - hist[0][0]).total_seconds() / 86400
-            r.min_all = min(v for _, v in hist)
-            r.max_all = max(v for _, v in hist)
+            tmin = min(hist, key=lambda p: p[1])
+            tmax = max(hist, key=lambda p: p[1])
+            r.min_all, r.min_all_zeit = tmin[1], tmin[0]
+            r.max_all, r.max_all_zeit = tmax[1], tmax[0]
+            r.mittel_all = round(sum(v for _, v in hist) / len(hist), 3)
+            r.verlauf_start = hist[0][0]
             last30 = [v for t, v in hist if t >= r.zeit - dt.timedelta(days=30)]
             r.min30, r.max30 = min(last30), max(last30)
             for attr, days, tol in (("d24", 1, dt.timedelta(hours=6)),
@@ -765,8 +786,7 @@ def run_fetch(cfg: dict[str, Any]) -> Report:
                     setattr(r, attr, round(r.wert - ref, 3))
         results.append(r)
 
-    current_values = [r.wert for r in results if r.wert is not None and not r.veraltet]
-    konv = detect_convention(cfg, current_values)
+    konv = detect_convention(cfg, [r.wert for r in results if r.wert is not None])
     rep = Report(abgerufen=now, stationen=results, konvention=konv, token_exp=token.exp)
     if token.remaining < dt.timedelta(hours=float(cfg.get("token_puffer_stunden", 24))):
         rep.token_hinweis = ("Token läuft am "
@@ -798,40 +818,52 @@ def _trend_word(delta: float | None, konv: str) -> str:
         return "—"
     if abs(delta) < 0.01:
         return "gleichbleibend"
-    rising_water = delta > 0 if konv == "mnn_minus_gok" else delta < 0
+    rising_water = delta > 0 if konv in ("mnn", "mnn_minus_gok") else delta < 0
     return "Grundwasser steigt" if rising_water else "Grundwasser fällt"
 
 
 def _keller_estimate(cfg: dict[str, Any], wert: float, konv: str) -> float | None:
     haus = cfg.get("haus") or {}
     gok, kb = haus.get("gok_mnn"), haus.get("kellerboden_mnn")
-    if gok is None or kb is None:
+    if kb is None:
         return None
-    spiegel = gok + wert if konv == "mnn_minus_gok" else gok - wert
+    if konv == "mnn":
+        spiegel = wert
+    elif gok is None:
+        return None
+    else:
+        spiegel = gok + wert if konv == "mnn_minus_gok" else gok - wert
     return spiegel - kb  # negativ = unter Kellerboden
 
 
 def render_report(rep: Report, cfg: dict[str, Any]) -> str:
-    unit = cfg.get("einheit_label", "m (mNN − GOK)")
+    unit = unit_label(cfg, rep.konvention)
     loc = lambda d: d.astimezone(TZ_LOCAL).strftime("%d.%m.%Y %H:%M")  # noqa: E731
+    day = lambda d: d.astimezone(TZ_LOCAL).strftime("%d.%m.%Y") if d else "—"  # noqa: E731
+    erklaerung = {
+        "mnn": "Die Werte sind die absolute Höhe des Grundwasserspiegels in m ü. NN (kein "
+               "Flurabstand). Steigender Wert = steigendes Grundwasser. Absolute Höhen "
+               "verschiedener Messstellen nicht direkt vergleichen (Grundwassergefälle).",
+        "mnn_minus_gok": "Werte ≤ 0 = Wasserspiegel unter Gelände; ein steigender Wert bedeutet "
+                         "steigendes Grundwasser.",
+        "flurabstand": "Die Werte sind positiv und werden als Flurabstand gelesen (Tiefe unter "
+                       "Gelände): ein steigender Wert bedeutet SINKENDES Grundwasser.",
+    }[rep.konvention]
     lines = [
         f"## Grundwasser Karlsfeld (SEBA Hydrocenter) – Abruf {loc(rep.abgerufen)}",
         "",
-        f"Einheit aller Werte: **{unit}**. "
-        + ("Werte ≤ 0 = Wasserspiegel unter Gelände; ein steigender Wert bedeutet steigendes Grundwasser."
-           if rep.konvention == "mnn_minus_gok" else
-           "Die Werte sind positiv und werden als Flurabstand gelesen (Tiefe unter Gelände): "
-           "ein steigender Wert bedeutet SINKENDES Grundwasser."),
+        f"Einheit aller Werte: **{unit}**. " + erklaerung,
         "",
-        f"| Messstelle | Stand [{unit}] | Messzeit | Alter | Δ 24 h | Δ 7 T | Δ 30 T | Trend (7 T) | Status |",
-        "|---|---|---|---|---|---|---|---|---|",
+        f"| Messstelle | Stand [{unit}] | Messzeit | Alter | Δ 24 h | Δ 7 T | Δ 30 T | Trend (7 T) "
+        "| Mittel seit Beginn | Höchststand (Datum) | Status |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     stale, errors = [], []
     for r in rep.stationen:
         if r.wert is None:
             status = "❌ keine Daten" + (f" ({r.fehler[:80]})" if r.fehler else "")
             errors.append(r.name)
-            lines.append(f"| {r.name} ({r.sensor_id}) | — | — | — | — | — | — | — | {status} |")
+            lines.append(f"| {r.name} ({r.sensor_id}) | — | — | — | — | — | — | — | — | — | {status} |")
             continue
         if r.veraltet:
             status = "⚠️ veraltet / vorübergehend offline"
@@ -843,32 +875,42 @@ def render_report(rep: Report, cfg: dict[str, Any]) -> str:
         lines.append(
             f"| {r.name} ({r.sensor_id}) | {stand} | {loc(r.zeit)} | {_fmt_age(r.alter)} | "
             f"{_fmt(r.d24, True)} | {_fmt(r.d7, True)} | {_fmt(r.d30, True)} | "
-            f"{_trend_word(r.d7 if r.d7 is not None else r.d24, rep.konvention) if not r.veraltet else '—'} | {status} |"
+            f"{_trend_word(r.d7 if r.d7 is not None else r.d24, rep.konvention) if not r.veraltet else '—'} | "
+            f"{_fmt(r.mittel_all)} (seit {day(r.verlauf_start)}) | "
+            f"{_fmt(r.max_all if rep.konvention != 'flurabstand' else r.min_all)} "
+            f"({day(r.max_all_zeit if rep.konvention != 'flurabstand' else r.min_all_zeit)}) | {status} |"
         )
 
     aktuelle = [r for r in rep.stationen if r.wert is not None and not r.veraltet]
     lines.append("")
     if aktuelle:
-        mean = sum(r.wert for r in aktuelle) / len(aktuelle)  # type: ignore[misc]
         d7s = [r.d7 for r in aktuelle if r.d7 is not None]
-        lines.append(f"**Mittel der {len(aktuelle)} aktuellen Messstellen:** {_fmt(mean)} {unit}"
-                     + (f", mittlere Änderung 7 Tage {_fmt(sum(d7s) / len(d7s), True)} m"
-                        f" ({_trend_word(sum(d7s) / len(d7s), rep.konvention)})" if d7s else ""))
-        est = _keller_estimate(cfg, mean, rep.konvention)
-        if est is not None:
-            lines.append(
-                f"**Grobe Übertragung aufs Haus:** Grundwasser ca. {_fmt(abs(est))} m "
-                f"{'unter' if est < 0 else 'ÜBER'} Kellerboden "
-                f"({_fmt(cfg['haus']['kellerboden_mnn'])} m ü. NN). Nur Näherung – Gelände und "
-                "Grundwassergefälle zwischen Messstelle und Grundstück sind nicht berücksichtigt.")
+        if rep.konvention != "mnn":  # absolute Höhen verschiedener Orte nicht mitteln
+            mean = sum(r.wert for r in aktuelle) / len(aktuelle)  # type: ignore[misc]
+            lines.append(f"**Mittel der {len(aktuelle)} aktuellen Messstellen:** {_fmt(mean)} {unit}")
+        if d7s:
+            m7 = sum(d7s) / len(d7s)
+            lines.append(f"**Mittlere Änderung 7 Tage ({len(d7s)} aktuelle Messstellen):** "
+                         f"{_fmt(m7, True)} m ({_trend_word(m7, rep.konvention)})")
         for r in aktuelle:
-            # Nur aussagekräftig, wenn der lokale Verlauf mindestens ~90 Tage abdeckt
-            if (r.max_all is not None and r.wert is not None
-                    and r.verlauf_tage is not None and r.verlauf_tage >= 90):
-                hi_is_wet = rep.konvention == "mnn_minus_gok"
+            if r.wert is None:
+                continue
+            if rep.konvention != "mnn":
+                est = _keller_estimate(cfg, r.wert, rep.konvention)
+            else:
+                est = _keller_estimate(cfg, r.wert, "mnn")
+            if est is not None:
+                lines.append(
+                    f"{r.name}: Wasserspiegel {_fmt(abs(est))} m {'unter' if est < 0 else 'ÜBER'} "
+                    f"Kellerboden ({_fmt(cfg['haus']['kellerboden_mnn'])} m ü. NN) – nur Näherung, "
+                    "Grundwassergefälle zwischen Messstelle und Haus nicht berücksichtigt.")
+            # Nur aussagekräftig, wenn der Verlauf mindestens ~90 Tage abdeckt
+            if (r.max_all is not None and r.verlauf_tage is not None and r.verlauf_tage >= 90):
+                hi_is_wet = rep.konvention != "flurabstand"
                 extreme = r.max_all if hi_is_wet else r.min_all
                 if extreme is not None and abs(r.wert - extreme) < 0.05:
-                    lines.append(f"⚠️ {r.name}: Stand liegt am bisher höchsten Grundwasserstand im lokalen Verlauf.")
+                    lines.append(f"⚠️ {r.name}: Stand liegt am bisher höchsten Grundwasserstand "
+                                 f"seit {day(r.verlauf_start)}.")
     if stale:
         lines.append(f"⚠️ Veraltet (> {cfg.get('max_alter_stunden', 48)} h, nicht als aktuell gewertet): "
                      + ", ".join(stale))
@@ -883,7 +925,7 @@ def render_report(rep: Report, cfg: dict[str, Any]) -> str:
         lines.append("🔑 " + rep.token_hinweis)
     lines.append("")
     lines.append("Quelle: SEBA Hydrocenter (seba-hydrocenter.com), Gastzugang Gemeinde Karlsfeld. "
-                 "Verlauf/Δ aus lokalem Speicher; Δ erst verfügbar, wenn Werte aus dem Vergleichszeitraum vorliegen.")
+                 "Δ, Mittel und Höchststand aus der von SEBA gelieferten Zeitreihe.")
     return "\n".join(lines)
 
 
@@ -891,7 +933,7 @@ def report_dict(rep: Report, cfg: dict[str, Any]) -> dict[str, Any]:
     iso = lambda d: d.isoformat() if d else None  # noqa: E731
     return {
         "abgerufen": iso(rep.abgerufen),
-        "einheit": cfg.get("einheit_label"),
+        "einheit": unit_label(cfg, rep.konvention),
         "konvention": rep.konvention,
         "token_gueltig_bis": iso(rep.token_exp),
         "token_hinweis": rep.token_hinweis,
@@ -900,6 +942,9 @@ def report_dict(rep: Report, cfg: dict[str, Any]) -> dict[str, Any]:
             "alter_h": round(r.alter.total_seconds() / 3600, 1) if r.alter else None,
             "veraltet": r.veraltet, "fehler": r.fehler, "delta_24h": r.d24, "delta_7t": r.d7,
             "delta_30t": r.d30, "min_30t": r.min30, "max_30t": r.max30,
+            "mittel_gesamt": r.mittel_all, "verlauf_seit": iso(r.verlauf_start),
+            "hoechststand": r.max_all, "hoechststand_zeit": iso(r.max_all_zeit),
+            "tiefststand": r.min_all, "tiefststand_zeit": iso(r.min_all_zeit),
         } for r in rep.stationen],
     }
 
@@ -907,7 +952,7 @@ def report_dict(rep: Report, cfg: dict[str, Any]) -> dict[str, Any]:
 def render_history(cfg: dict[str, Any], sensor: str | None, tage: int) -> str:
     con = db()
     since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=tage)
-    unit = cfg.get("einheit_label", "m (mNN − GOK)")
+    unit = cfg.get("einheit_label") or "wie API (Karlsfeld: m ü. NN)"
     out = [f"## Verlauf der letzten {tage} Tage (Tageswerte, letzter Wert je Tag) – Einheit {unit}", ""]
     ids = [s for s in cfg["sensoren"] if sensor in (None, "", s)
            or (sensor or "").lower() in str(cfg["sensoren"][s]).lower()]
@@ -976,9 +1021,14 @@ def write_outputs(out: Path, rep: Report, cfg: dict[str, Any]) -> None:
         w.writerow(["sensor_id", "name", "zeit_utc", "wert"])
         names = {sid: (m.get("name", sid) if isinstance(m, dict) else str(m))
                  for sid, m in cfg["sensoren"].items()}
+        # Nur ein Wert pro Tag (der letzte), damit die Datei im Repository klein bleibt.
+        # Die volle Auflösung liefert SEBA bei jedem Abruf ohnehin komplett mit.
+        daily: dict[tuple[str, str], tuple[str, float]] = {}
         for sid, t, v in con.execute(
                 "SELECT sensor_id, zeit_utc, wert FROM messwerte ORDER BY sensor_id, zeit_utc"):
-            w.writerow([sid, names.get(sid, sid), t, v])
+            daily[(sid, t[:10])] = (t, v)
+        for (sid, _), (t, v) in daily.items():
+            w.writerow([sid, names.get(sid, sid), t, round(v, 3)])
     tmp.replace(out / "verlauf.csv")
     for r in rep.stationen:  # Diagnose: Rohantwort ablegen, wenn das Format nicht erkannt wurde
         p = out / f"rohdaten_{r.sensor_id}.json"
